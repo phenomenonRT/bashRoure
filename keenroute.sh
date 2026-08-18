@@ -10,8 +10,6 @@
 #      и назначаете туда нужные WAN/VPN-подключения с приоритетом.
 #      Это делает сам Keenetic: создаёт fwmark, таблицу маршрутизации,
 #      следит за обрывом связи и переключением на резервный канал.
-#      Пересоздавать это скриптом ненадёжно — недокументированный
-#      формат RCI может отличаться между прошивками.
 #
 #   2) Этот скрипт узнаёт fwmark созданной политики через локальный
 #      RCI (127.0.0.1:79 — доступен без авторизации только если
@@ -21,28 +19,24 @@
 #      политики — дальше пакет летит по правилам, которые уже
 #      настроены в "Приоритеты подключений".
 #
-#  ТРЕБОВАНИЯ:
-#   - Entware на роутере (opkg install iptables ipset curl jq dnsmasq-full)
-#   - dnsmasq из Entware как локальный резолвер (для авто-пополнения
-#     ipset при резолве доменов). Если резолвинг у вас через AdGuard
-#     Home — см. блок AGH_MODE ниже, вариант через ipset-file AGH.
+#  НЕОБХОДИМЫЕ ПАКЕТЫ ENTWARE:
+#   Для работы скрипта требуется установить в Entware следующие пакеты:
+#     opkg update
+#     opkg install iptables ipset curl jq dnsmasq-full
 #
-#  УСТАНОВКА:
-#   1. Скопируйте файл на роутер, например в /opt/etc/keenroute/keenroute.sh
-#   2. chmod +x /opt/etc/keenroute/keenroute.sh
-#   3. Отредактируйте секцию CONFIG ниже (или вынесенный keenroute.conf)
-#   4. /opt/etc/keenroute/keenroute.sh install   — разложит init.d и hook
-#   5. /opt/etc/keenroute/keenroute.sh start
-#   
-#   opkg install iptables ipset curl jq dnsmasq-full
-#   mkdir -p /opt/etc/keenroute
-#   # скопировать keenroute.sh сюда
-#   chmod +x /opt/etc/keenroute/keenroute.sh
-#   /opt/etc/keenroute/keenroute.sh          # создаст keenroute.conf и списки по умолчанию
-#   nano /opt/etc/keenroute/keenroute.conf   # указать имя политики и списки доменов/подсетей
-#   /opt/etc/keenroute/keenroute.sh install
-#   /opt/etc/keenroute/keenroute.sh start
-#   /opt/etc/keenroute/keenroute.sh status
+#   Описание пакетов:
+#   - iptables      — управление правилами маркировки и маршрутизации (mangle)
+#   - ipset         — создание и ведение высокоскоростных списков IP/подсетей
+#   - curl          — получение данных от локального RCI API Keenetic (порт 79)
+#   - jq            — извлечение fwmark из JSON-ответов RCI API
+#   - dnsmasq-full  — DNS-сервер с поддержкой опции ipset для доменов
+#
+#  УСТАНОВКА И ЗАПУСК:
+#   1. opkg update && opkg install iptables ipset curl jq dnsmasq-full
+#   2. Скопируйте файл на роутер: /opt/etc/keenroute/keenroute.sh
+#   3. chmod +x /opt/etc/keenroute/keenroute.sh
+#   4. /opt/etc/keenroute/keenroute.sh install   — настроит автозапуск и хук NDM
+#   5. /opt/etc/keenroute/keenroute.sh start     — запустит маршрутизацию
 #
 # =====================================================================
 
@@ -63,6 +57,24 @@ CHAIN_OUT="KEENROUTE_OUT"
 log() { logger -t keenroute -- "$*" 2>/dev/null || echo "[keenroute] $*"; }
 die() { log "ERROR: $*"; echo "ERROR: $*" >&2; exit 1; }
 
+# Проверка поддержки IPv6 в системе
+check_ipv6() {
+    [ -f /proc/net/if_inet6 ]
+}
+
+# Проверка наличия всех необходимых утилит Entware
+check_dependencies() {
+    MISSING=""
+    for cmd in iptables ipset curl jq; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            MISSING="$MISSING $cmd"
+        fi
+    done
+    if [ -n "$MISSING" ]; then
+        die "Отсутствуют утилиты:$MISSING. Установите их командой: opkg update && opkg install iptables ipset curl jq dnsmasq-full"
+    fi
+}
+
 # ---------------------------------------------------------------------
 # Конфиг по умолчанию, если keenroute.conf ещё не создан
 # ---------------------------------------------------------------------
@@ -74,11 +86,11 @@ write_default_conf() {
 # Формат строки:
 #   ИМЯ_НАБОРА  ТИП  ПОЛИТИКА  ИСТОЧНИК
 #
-#   ИМЯ_НАБОРА — имя ipset, латиницей, без пробелов
+#   ИМЯ_НАБОРА — имя ipset, латиницей, без пробелов (до 29 символов)
 #   ТИП        — domains (список доменов) | cidr (список подсетей CIDR)
-#   ПОЛИТИКА   — точное имя (description) политики доступа Keenetic,
+#   ПОЛИТИКА   — точное имя (description) или название политики доступа Keenetic,
 #                созданной в "Приоритеты подключений"
-#   ИСТОЧНИК   — путь к файлу со списком (по одному значению в строке,
+#   ИСТОЧНИК   — путь к файлу со списком (по одного значению в строке,
 #                строки, начинающиеся с #, игнорируются)
 #
 # Примеры:
@@ -105,79 +117,130 @@ EOF
 [ -f "$CONF_FILE" ] || write_default_conf
 
 # ---------------------------------------------------------------------
-# Получение fwmark политики через локальный RCI
+# Разбор keenroute.conf, пропуская комментарии/пустые строки и \r
 # ---------------------------------------------------------------------
-get_policy_mark() {
-    POLICY_NAME="$1"
-    MARK=$(curl -s "http://127.0.0.1:79/rci/show/ip/policy" \
-        | jq -r --arg name "$POLICY_NAME" \
-          '.[] | select(.description==$name) | .mark' \
-        | head -n1)
-    if [ -z "${MARK:-}" ] || [ "$MARK" = "null" ]; then
-        die "политика доступа '$POLICY_NAME' не найдена. Создайте её в Интернет -> Приоритеты подключений -> Политики доступа."
-    fi
-    echo "$MARK"
+each_rule() {
+    [ -f "$CONF_FILE" ] || return 0
+    grep -Ev '^\s*(#|$)' "$CONF_FILE" | tr -d '\r' || true
 }
 
 # ---------------------------------------------------------------------
-# Разбор keenroute.conf, пропуская комментарии/пустые строки
+# Получение fwmark политики через локальный RCI с повторными попытками
 # ---------------------------------------------------------------------
-each_rule() {
-    grep -Ev '^\s*(#|$)' "$CONF_FILE"
+get_policy_mark() {
+    POLICY_NAME="$1"
+    MARK=""
+    
+    # До 15 попыток ожидания ответа RCI на порту 79 (актуально при старте роутера)
+    for i in $(seq 1 15); do
+        RESP=$(curl -s --connect-timeout 2 "http://127.0.0.1:79/rci/show/ip/policy" 2>/dev/null || true)
+        if [ -n "$RESP" ]; then
+            MARK=$(echo "$RESP" | jq -r --arg name "$POLICY_NAME" \
+                '.[] | select(.description==$name or .name==$name) | .mark' 2>/dev/null | head -n1 || true)
+            [ -n "$MARK" ] && [ "$MARK" != "null" ] && break
+        fi
+        sleep 2
+    done
+
+    if [ -z "${MARK:-}" ] || [ "$MARK" = "null" ]; then
+        die "политика доступа '$POLICY_NAME' не найдена. Создайте её в Интернет -> Приоритеты подключений -> Политики доступа."
+    fi
+
+    # Нормализация формата маркера к hex (0x...)
+    case "$MARK" in
+        0x*|0X*) echo "$MARK" ;;
+        *)       printf "0x%x\n" "$MARK" 2>/dev/null || echo "$MARK" ;;
+    esac
 }
 
 # ---------------------------------------------------------------------
 # Создание ipset-ов
 # ---------------------------------------------------------------------
 create_ipsets() {
-    each_rule | while read -r SET_NAME TYPE POLICY SRC_FILE; do
+    TMP_RULES=$(mktemp)
+    each_rule > "$TMP_RULES"
+
+    while read -r SET_NAME TYPE POLICY SRC_FILE || [ -n "$SET_NAME" ]; do
+        [ -n "$SET_NAME" ] || continue
         case "$TYPE" in
             domains)
-                ipset create "$SET_NAME"  hash:ip timeout 86400 -exist
-                ipset create "${SET_NAME}6" hash:ip timeout 86400 family inet6 -exist
+                ipset create "$SET_NAME" hash:ip timeout 86400 -exist
+                if check_ipv6; then
+                    ipset create "${SET_NAME}6" hash:ip timeout 86400 family inet6 -exist
+                fi
                 ;;
             cidr)
-                ipset create "$SET_NAME"  hash:net -exist
-                ipset create "${SET_NAME}6" hash:net family inet6 -exist
+                ipset create "$SET_NAME" hash:net -exist
+                if check_ipv6; then
+                    ipset create "${SET_NAME}6" hash:net family inet6 -exist
+                fi
                 ;;
             *)
                 log "неизвестный тип '$TYPE' для набора $SET_NAME, пропуск"
                 ;;
         esac
-    done
+    done < "$TMP_RULES"
+
+    rm -f "$TMP_RULES"
 }
 
 # ---------------------------------------------------------------------
 # Наполнение ipset для правил типа cidr (статические подсети)
 # ---------------------------------------------------------------------
 fill_cidr_sets() {
-    each_rule | while read -r SET_NAME TYPE POLICY SRC_FILE; do
+    TMP_RULES=$(mktemp)
+    each_rule > "$TMP_RULES"
+
+    while read -r SET_NAME TYPE POLICY SRC_FILE || [ -n "$SET_NAME" ]; do
         [ "$TYPE" = "cidr" ] || continue
         [ -f "$SRC_FILE" ] || { log "нет файла $SRC_FILE, пропуск"; continue; }
-        grep -Ev '^\s*(#|$)' "$SRC_FILE" | while read -r NET; do
+        
+        grep -Ev '^\s*(#|$)' "$SRC_FILE" | tr -d '\r' | while read -r NET || [ -n "$NET" ]; do
+            [ -n "$NET" ] || continue
             case "$NET" in
-                *:*) ipset add "${SET_NAME}6" "$NET" -exist ;;
-                *)   ipset add "$SET_NAME"    "$NET" -exist ;;
+                *:*) 
+                    if check_ipv6; then
+                        ipset add "${SET_NAME}6" "$NET" -exist 2>/dev/null || true
+                    fi
+                    ;;
+                *)   
+                    ipset add "$SET_NAME" "$NET" -exist 2>/dev/null || true
+                    ;;
             esac
         done
-    done
+    done < "$TMP_RULES"
+
+    rm -f "$TMP_RULES"
 }
 
 # ---------------------------------------------------------------------
-# Генерация конфигурации dnsmasq: ipset=/domain1/domain2/имя_набора
-# При резолве домена dnsmasq сам добавит полученный IP в ipset
+# Генерация конфигурации dnsmasq: ipset=/domain/имя_набора
 # ---------------------------------------------------------------------
 generate_dnsmasq_conf() {
     mkdir -p "$DNSMASQ_DIR"
     OUT="${DNSMASQ_DIR}/keenroute-ipset.conf"
     : > "$OUT"
-    each_rule | while read -r SET_NAME TYPE POLICY SRC_FILE; do
+
+    TMP_RULES=$(mktemp)
+    each_rule > "$TMP_RULES"
+
+    HAS_V6=$(check_ipv6 && echo "1" || echo "0")
+
+    while read -r SET_NAME TYPE POLICY SRC_FILE || [ -n "$SET_NAME" ]; do
         [ "$TYPE" = "domains" ] || continue
         [ -f "$SRC_FILE" ] || { log "нет файла $SRC_FILE, пропуск"; continue; }
-        DOMAINS=$(grep -Ev '^\s*(#|$)' "$SRC_FILE" | tr '\n' '/' | sed 's#/$##')
-        [ -n "$DOMAINS" ] || continue
-        echo "ipset=/${DOMAINS}/${SET_NAME},${SET_NAME}6" >> "$OUT"
-    done
+
+        grep -Ev '^\s*(#|$)' "$SRC_FILE" | tr -d '\r' | while read -r DOMAIN || [ -n "$DOMAIN" ]; do
+            [ -n "$DOMAIN" ] || continue
+            if [ "$HAS_V6" = "1" ]; then
+                echo "ipset=/${DOMAIN}/${SET_NAME},${SET_NAME}6" >> "$OUT"
+            else
+                echo "ipset=/${DOMAIN}/${SET_NAME}" >> "$OUT"
+            fi
+        done
+    done < "$TMP_RULES"
+
+    rm -f "$TMP_RULES"
     log "сгенерирован $OUT"
 }
 
@@ -186,7 +249,6 @@ reload_dnsmasq() {
         /opt/etc/init.d/S56dnsmasq restart >/dev/null 2>&1 || true
     else
         log "ВНИМАНИЕ: Entware dnsmasq не найден. Автопополнение ipset по доменам работать не будет."
-        log "Либо установите: opkg install dnsmasq-full, либо настройте домены через AdGuard Home ipset-file."
     fi
 }
 
@@ -202,44 +264,68 @@ build_apply_scripts() {
         echo "iptables -w -t mangle -N $CHAIN_OUT 2>/dev/null || iptables -w -t mangle -F $CHAIN_OUT"
     } > "$IPV4_APPLY"
 
-    {
-        echo "#!/bin/sh"
-        echo "ip6tables -w -t mangle -N $CHAIN_PRE 2>/dev/null || ip6tables -w -t mangle -F $CHAIN_PRE"
-        echo "ip6tables -w -t mangle -N $CHAIN_OUT 2>/dev/null || ip6tables -w -t mangle -F $CHAIN_OUT"
-    } > "$IPV6_APPLY"
+    if check_ipv6; then
+        {
+            echo "#!/bin/sh"
+            echo "ip6tables -w -t mangle -N $CHAIN_PRE 2>/dev/null || ip6tables -w -t mangle -F $CHAIN_PRE"
+            echo "ip6tables -w -t mangle -N $CHAIN_OUT 2>/dev/null || ip6tables -w -t mangle -F $CHAIN_OUT"
+        } > "$IPV6_APPLY"
+    fi
 
-    each_rule | while read -r SET_NAME TYPE POLICY SRC_FILE; do
+    TMP_RULES=$(mktemp)
+    each_rule > "$TMP_RULES"
+
+    while read -r SET_NAME TYPE POLICY SRC_FILE || [ -n "$SET_NAME" ]; do
+        [ -n "$SET_NAME" ] || continue
         MARK=$(get_policy_mark "$POLICY")
+
+        # Маркировка только целевого трафика, совпадающего с ipset:
+        # 1. Восстановить метку для существующих соединений из этого ipset
+        # 2. Установить маркер пакета и сохранить его в connmark для новых соединений
         {
-            echo "iptables -w -t mangle -A $CHAIN_PRE -m set --match-set $SET_NAME dst -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x${MARK}"
-            echo "iptables -w -t mangle -A $CHAIN_OUT -m set --match-set $SET_NAME dst -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x${MARK}"
+            echo "iptables -w -t mangle -A $CHAIN_PRE -m set --match-set $SET_NAME dst -j CONNMARK --restore-mark"
+            echo "iptables -w -t mangle -A $CHAIN_PRE -m set --match-set $SET_NAME dst -m conntrack --ctstate NEW -j MARK --set-mark ${MARK}"
+            echo "iptables -w -t mangle -A $CHAIN_PRE -m set --match-set $SET_NAME dst -m conntrack --ctstate NEW -j CONNMARK --save-mark"
+            
+            echo "iptables -w -t mangle -A $CHAIN_OUT -m set --match-set $SET_NAME dst -j CONNMARK --restore-mark"
+            echo "iptables -w -t mangle -A $CHAIN_OUT -m set --match-set $SET_NAME dst -m conntrack --ctstate NEW -j MARK --set-mark ${MARK}"
+            echo "iptables -w -t mangle -A $CHAIN_OUT -m set --match-set $SET_NAME dst -m conntrack --ctstate NEW -j CONNMARK --save-mark"
         } >> "$IPV4_APPLY"
-        {
-            echo "ip6tables -w -t mangle -A $CHAIN_PRE -m set --match-set ${SET_NAME}6 dst -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x${MARK}"
-            echo "ip6tables -w -t mangle -A $CHAIN_OUT -m set --match-set ${SET_NAME}6 dst -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x${MARK}"
-        } >> "$IPV6_APPLY"
-    done
+
+        if check_ipv6; then
+            {
+                echo "ip6tables -w -t mangle -A $CHAIN_PRE -m set --match-set ${SET_NAME}6 dst -j CONNMARK --restore-mark"
+                echo "ip6tables -w -t mangle -A $CHAIN_PRE -m set --match-set ${SET_NAME}6 dst -m conntrack --ctstate NEW -j MARK --set-mark ${MARK}"
+                echo "ip6tables -w -t mangle -A $CHAIN_PRE -m set --match-set ${SET_NAME}6 dst -m conntrack --ctstate NEW -j CONNMARK --save-mark"
+                
+                echo "ip6tables -w -t mangle -A $CHAIN_OUT -m set --match-set ${SET_NAME}6 dst -j CONNMARK --restore-mark"
+                echo "ip6tables -w -t mangle -A $CHAIN_OUT -m set --match-set ${SET_NAME}6 dst -m conntrack --ctstate NEW -j MARK --set-mark ${MARK}"
+                echo "ip6tables -w -t mangle -A $CHAIN_OUT -m set --match-set ${SET_NAME}6 dst -m conntrack --ctstate NEW -j CONNMARK --save-mark"
+            } >> "$IPV6_APPLY"
+        fi
+    done < "$TMP_RULES"
+
+    rm -f "$TMP_RULES"
 
     {
-        echo "iptables -w -t mangle -A $CHAIN_PRE -j CONNMARK --restore-mark"
-        echo "iptables -w -t mangle -A $CHAIN_OUT -j CONNMARK --restore-mark"
         echo "iptables -w -t mangle -C PREROUTING -j $CHAIN_PRE 2>/dev/null || iptables -w -t mangle -I PREROUTING -j $CHAIN_PRE"
         echo "iptables -w -t mangle -C OUTPUT     -j $CHAIN_OUT 2>/dev/null || iptables -w -t mangle -I OUTPUT     -j $CHAIN_OUT"
     } >> "$IPV4_APPLY"
 
-    {
-        echo "ip6tables -w -t mangle -A $CHAIN_PRE -j CONNMARK --restore-mark"
-        echo "ip6tables -w -t mangle -A $CHAIN_OUT -j CONNMARK --restore-mark"
-        echo "ip6tables -w -t mangle -C PREROUTING -j $CHAIN_PRE 2>/dev/null || ip6tables -w -t mangle -I PREROUTING -j $CHAIN_PRE"
-        echo "ip6tables -w -t mangle -C OUTPUT     -j $CHAIN_OUT 2>/dev/null || ip6tables -w -t mangle -I OUTPUT     -j $CHAIN_OUT"
-    } >> "$IPV6_APPLY"
+    if check_ipv6; then
+        {
+            echo "ip6tables -w -t mangle -C PREROUTING -j $CHAIN_PRE 2>/dev/null || ip6tables -w -t mangle -I PREROUTING -j $CHAIN_PRE"
+            echo "ip6tables -w -t mangle -C OUTPUT     -j $CHAIN_OUT 2>/dev/null || ip6tables -w -t mangle -I OUTPUT     -j $CHAIN_OUT"
+        } >> "$IPV6_APPLY"
+    fi
 
-    chmod +x "$IPV4_APPLY" "$IPV6_APPLY"
+    chmod +x "$IPV4_APPLY"
+    [ -f "$IPV6_APPLY" ] && chmod +x "$IPV6_APPLY"
 }
 
 apply_rules() {
-    "$IPV4_APPLY"
-    "$IPV6_APPLY"
+    [ -x "$IPV4_APPLY" ] && "$IPV4_APPLY"
+    [ -x "$IPV6_APPLY" ] && check_ipv6 && "$IPV6_APPLY"
     log "правила iptables/CONNMARK применены"
 }
 
@@ -272,8 +358,9 @@ EOF
 # переустанавливает правила keenroute после того, как NDM
 # перестраивает firewall (смена WAN, VPN, изменение политик и т.п.)
 [ "\$table" != "mangle" ] && exit 0
-$IPV4_APPLY >/dev/null 2>&1
-$IPV6_APPLY >/dev/null 2>&1
+if [ -x "$SELF" ]; then
+    "$SELF" start >/dev/null 2>&1
+fi
 exit 0
 EOF
     chmod +x "$NETFILTER_HOOK"
@@ -284,6 +371,7 @@ EOF
 # Основные команды
 # ---------------------------------------------------------------------
 cmd_start() {
+    check_dependencies
     create_ipsets
     fill_cidr_sets
     generate_dnsmasq_conf
@@ -294,28 +382,47 @@ cmd_start() {
 }
 
 cmd_stop() {
-    iptables  -w -t mangle -D PREROUTING -j $CHAIN_PRE 2>/dev/null || true
-    iptables  -w -t mangle -D OUTPUT     -j $CHAIN_OUT 2>/dev/null || true
+    while iptables -w -t mangle -C PREROUTING -j $CHAIN_PRE 2>/dev/null; do
+        iptables -w -t mangle -D PREROUTING -j $CHAIN_PRE 2>/dev/null || break
+    done
+    while iptables -w -t mangle -C OUTPUT -j $CHAIN_OUT 2>/dev/null; do
+        iptables -w -t mangle -D OUTPUT -j $CHAIN_OUT 2>/dev/null || break
+    done
     iptables  -w -t mangle -F $CHAIN_PRE 2>/dev/null || true
     iptables  -w -t mangle -F $CHAIN_OUT 2>/dev/null || true
     iptables  -w -t mangle -X $CHAIN_PRE 2>/dev/null || true
     iptables  -w -t mangle -X $CHAIN_OUT 2>/dev/null || true
-    ip6tables -w -t mangle -D PREROUTING -j $CHAIN_PRE 2>/dev/null || true
-    ip6tables -w -t mangle -D OUTPUT     -j $CHAIN_OUT 2>/dev/null || true
-    ip6tables -w -t mangle -F $CHAIN_PRE 2>/dev/null || true
-    ip6tables -w -t mangle -F $CHAIN_OUT 2>/dev/null || true
-    ip6tables -w -t mangle -X $CHAIN_PRE 2>/dev/null || true
-    ip6tables -w -t mangle -X $CHAIN_OUT 2>/dev/null || true
+
+    if check_ipv6; then
+        while ip6tables -w -t mangle -C PREROUTING -j $CHAIN_PRE 2>/dev/null; do
+            ip6tables -w -t mangle -D PREROUTING -j $CHAIN_PRE 2>/dev/null || break
+        done
+        while ip6tables -w -t mangle -C OUTPUT -j $CHAIN_OUT 2>/dev/null; do
+            ip6tables -w -t mangle -D OUTPUT -j $CHAIN_OUT 2>/dev/null || break
+        done
+        ip6tables -w -t mangle -F $CHAIN_PRE 2>/dev/null || true
+        ip6tables -w -t mangle -F $CHAIN_OUT 2>/dev/null || true
+        ip6tables -w -t mangle -X $CHAIN_PRE 2>/dev/null || true
+        ip6tables -w -t mangle -X $CHAIN_OUT 2>/dev/null || true
+    fi
     log "keenroute остановлен, правила сняты"
 }
 
 cmd_status() {
     echo "--- ipsets ---"
-    each_rule | while read -r SET_NAME TYPE POLICY SRC_FILE; do
+    TMP_RULES=$(mktemp)
+    each_rule > "$TMP_RULES"
+
+    while read -r SET_NAME TYPE POLICY SRC_FILE || [ -n "$SET_NAME" ]; do
+        [ -n "$SET_NAME" ] || continue
         echo "[$SET_NAME] политика=$POLICY тип=$TYPE"
-        ipset list "$SET_NAME"  2>/dev/null | grep -c '^[0-9a-fA-F]' | xargs echo "  IPv4 адресов:"
-        ipset list "${SET_NAME}6" 2>/dev/null | grep -c '^[0-9a-fA-F]' | xargs echo "  IPv6 адресов:"
-    done
+        ipset list "$SET_NAME" 2>/dev/null | grep -c '^[0-9a-fA-F]' | xargs echo "  IPv4 адресов:"
+        if check_ipv6; then
+            ipset list "${SET_NAME}6" 2>/dev/null | grep -c '^[0-9a-fA-F]' | xargs echo "  IPv6 адресов:"
+        fi
+    done < "$TMP_RULES"
+    rm -f "$TMP_RULES"
+
     echo "--- правила mangle (v4) ---"
     iptables -w -t mangle -L $CHAIN_PRE -n -v 2>/dev/null || echo "(не запущено)"
 }
