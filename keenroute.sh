@@ -256,7 +256,7 @@ generate_dnsmasq_conf() {
 
 reload_dnsmasq() {
     if [ -x /opt/etc/init.d/S56dnsmasq ]; then
-        /opt/etc/init.d/S56dnsmasq restart >/dev/null 2>&1 || true
+        /opt/etc/init.d/S56dnsmasq reload >/dev/null 2>&1 || /opt/etc/init.d/S56dnsmasq restart >/dev/null 2>&1 || true
     else
         log "ВНИМАНИЕ: Entware dnsmasq не найден. Автопополнение ipset по доменам работать не будет."
     fi
