@@ -38,6 +38,16 @@
 #   4. /opt/etc/keenroute/keenroute.sh install   — настроит автозапуск и хук NDM
 #   5. /opt/etc/keenroute/keenroute.sh start     — запустит маршрутизацию
 #
+#  ОСТАНОВКА И УДАЛЕНИЕ:
+#   - Остановить маршрутизацию (снять правила iptables):
+#       /opt/etc/keenroute/keenroute.sh stop
+#
+#   - Полностью удалить из системы (снять правила, удалить автозапуск, хук и конфиг dnsmasq):
+#       /opt/etc/keenroute/keenroute.sh uninstall
+#
+#   - Удалить папку со скриптом и списками:
+#       rm -rf /opt/etc/keenroute
+#
 # =====================================================================
 
 set -eu
@@ -367,6 +377,40 @@ EOF
     log "установлен $NETFILTER_HOOK (авто-восстановление правил)"
 }
 
+uninstall_hooks() {
+    cmd_stop
+
+    if [ -f "$INIT_SCRIPT" ]; then
+        rm -f "$INIT_SCRIPT"
+        log "удален $INIT_SCRIPT (автозапуск)"
+    fi
+
+    if [ -f "$NETFILTER_HOOK" ]; then
+        rm -f "$NETFILTER_HOOK"
+        log "удален $NETFILTER_HOOK (netfilter-хук)"
+    fi
+
+    if [ -f "${DNSMASQ_DIR}/keenroute-ipset.conf" ]; then
+        rm -f "${DNSMASQ_DIR}/keenroute-ipset.conf"
+        reload_dnsmasq
+        log "удален ${DNSMASQ_DIR}/keenroute-ipset.conf"
+    fi
+
+    TMP_RULES=$(mktemp)
+    each_rule > "$TMP_RULES"
+    while read -r SET_NAME TYPE POLICY SRC_FILE || [ -n "$SET_NAME" ]; do
+        [ -n "$SET_NAME" ] || continue
+        ipset destroy "$SET_NAME" 2>/dev/null || true
+        if check_ipv6; then
+            ipset destroy "${SET_NAME}6" 2>/dev/null || true
+        fi
+    done < "$TMP_RULES"
+    rm -f "$TMP_RULES"
+
+    rm -rf "$RUN_DIR"
+    log "keenroute полностью удален и остановлен"
+}
+
 # ---------------------------------------------------------------------
 # Основные команды
 # ---------------------------------------------------------------------
@@ -428,20 +472,22 @@ cmd_status() {
 }
 
 case "${1:-}" in
-    install) install_hooks ;;
-    start)   cmd_start ;;
-    stop)    cmd_stop ;;
-    restart) cmd_stop; cmd_start ;;
-    status)  cmd_status ;;
+    install)   install_hooks ;;
+    uninstall) uninstall_hooks ;;
+    start)     cmd_start ;;
+    stop)      cmd_stop ;;
+    restart)   cmd_stop; cmd_start ;;
+    status)    cmd_status ;;
     *)
         cat <<EOF
-Использование: $0 {install|start|stop|restart|status}
+Использование: $0 {install|uninstall|start|stop|restart|status}
 
-  install  — разложить init.d автозапуск и netfilter-хук
-  start    — создать ipset, наполнить, применить маркировку и роутинг
-  stop     — снять все правила
-  restart  — stop + start
-  status   — показать текущее состояние ipset и iptables
+  install    — разложить init.d автозапуск и netfilter-хук
+  uninstall  — снять правила, удалить автозапуск, хук NDM и конфиг dnsmasq
+  start      — создать ipset, наполнить, применить маркировку и роутинг
+  stop       — снять все правила iptables и вернуть маршрутизацию по умолчанию
+  restart    — stop + start
+  status     — показать текущее состояние ipset и iptables
 
 Перед первым запуском отредактируйте:
   $CONF_FILE
