@@ -24,19 +24,13 @@
 #     opkg update
 #     opkg install iptables ipset curl jq dnsmasq-full
 #
-#   Описание пакетов:
-#   - iptables      — управление правилами маркировки и маршрутизации (mangle)
-#   - ipset         — создание и ведение высокоскоростных списков IP/подсетей
-#   - curl          — получение данных от локального RCI API Keenetic (порт 79)
-#   - jq            — извлечение fwmark из JSON-ответов RCI API
-#   - dnsmasq-full  — DNS-сервер с поддержкой опции ipset для доменов
-#
 #  УСТАНОВКА И ЗАПУСК:
 #   1. opkg update && opkg install iptables ipset curl jq dnsmasq-full
-#   2. Скопируйте файл на роутер: /opt/etc/keenroute/keenroute.sh
-#   3. chmod +x /opt/etc/keenroute/keenroute.sh
-#   4. /opt/etc/keenroute/keenroute.sh install   — настроит автозапуск и хук NDM
-#   5. /opt/etc/keenroute/keenroute.sh start     — запустит маршрутизацию
+#   2. mkdir -p /opt/etc/keenroute
+#   3. Скопируйте файл на роутер: /opt/etc/keenroute/keenroute.sh
+#   4. chmod +x /opt/etc/keenroute/keenroute.sh
+#   5. /opt/etc/keenroute/keenroute.sh install   — настроит автозапуск и хук NDM
+#   6. /opt/etc/keenroute/keenroute.sh start     — запустит маршрутизацию
 #
 #  ОСТАНОВКА И УДАЛЕНИЕ:
 #   - Остановить маршрутизацию (снять правила iptables):
